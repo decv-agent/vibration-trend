@@ -102,7 +102,30 @@ def active_readings(ts, vs):
             best_k = k
     if best_k is None:
         return list(zip(ts, vs))
+    # Guard 1: the upper side must hold a substantial share of readings.
+    # Otherwise the "floor" is really the baseline and the upper side is
+    # a minority of high outliers/glitches, which must not eat the
+    # baseline. The line is 40%: the dev set's genuine floors leave the
+    # upper side at 54-98%, while isolated-glitch clusters sit far below.
+    if n - best_k < 0.4 * n:
+        return list(zip(ts, vs))
     thr = sval[best_k - 1]
+    # Guard 2: if every low reading precedes every high reading, the low
+    # side is a single leading block -- the baseline of an abrupt step,
+    # not a recurring floor (genuine floors recur interleaved with active
+    # readings). Removing it would delete the pre-change baseline and
+    # hide the step. A trailing low block (inactive period at the end)
+    # is still removed.
+    lows_first = True
+    seen_high = False
+    for v in vs:
+        if v > thr:
+            seen_high = True
+        elif seen_high:
+            lows_first = False
+            break
+    if lows_first:
+        return list(zip(ts, vs))
     return [(t, v) for t, v in zip(ts, vs) if v > thr]
 
 
