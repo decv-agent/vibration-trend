@@ -1,403 +1,399 @@
 #!/usr/bin/env python3
-"""Vibration Trend Classification and Onset Estimation.
-
-Reads one JSON line {"timestamps": [...], "values": [...]} from each .in file
-in MAKEFUN_INPUT_DIR (default /input) and writes {"label": ..., "onset_time": ...}
-to the matching .out file in MAKEFUN_OUTPUT_DIR (default /output).
-
-Method (pure standard library, deterministic):
-  1. Split off low "floor" readings (inactive periods) by the largest
-     log-gap in the sorted values, guarded so genuine operating levels
-     are not mistaken for floor.
-  2. Rules A/B for insufficient_data (active count / active span).
-  3. Split scan: for every split with >=6 pre readings spanning >=10d
-     and >=7 post readings spanning >=14d, compare segment medians.
-     A split is a change candidate when the post median is >=1.12x the
-     pre median; the best split maximises the separation z-score.
-  4. Post-shape decides spike (peak then return near baseline) vs a
-     change still elevated at the end (rise vs step by mid/late medians).
-  5. Onset is refined by walking back from the best split to where the
-     trailing median first drops to the pre-change level, then bracketed
-     by raw readings (midpoint of last <=1.10x / first >=1.15x level).
-  6. Unconfirmed departures (too few readings / too short spans) are
-     insufficient_data (rule C / ambiguous zone). Brief departures that
-     decay are transients/glitches and are skipped.
-"""
-
-import json
-import math
-import os
-import sys
+# Vibration trend classification and onset estimation (stdlib only).
+# Reads {"timestamps", "values"} per .in file in MAKEFUN_INPUT_DIR
+# (default /input); writes {"label", "onset_time"} to MAKEFUN_OUTPUT_DIR.
+import json, math, os, sys
+from bisect import bisect_left
 
 
-# --- tunables -------------------------------------------------------------
-FLOOR_GAP = 0.35        # min log-gap that can separate floor from active
-FLOOR_MED_RATIO = 0.5   # floor max must be < this x median of active side
-FLOOR_TIGHT = 1.5       # floor cluster log-spread must be at/below this
-SPLIT_RATIO = 1.12      # post/pre median ratio for a change candidate
-SMOOTH_WIN = 5          # rolling-median window (readings)
-SPIKE_PEAK = 1.55       # spike peak must reach this x pre-change level
-SPIKE_END = 1.35        # spike end level must be at/below this x level
-SPIKE_PEAK_END = 1.35   # spike peak must exceed end level by this factor
-SPIKE_SPAN_D = 2.5      # spike elevation must span at least this many days
-SPIKE_MIN_N = 4         # ... and at least this many readings
-RISE_RATIO = 1.20       # last-quarter vs mid-quarter median ratio for rise
-END_ELEV = 1.15         # end still elevated above this x level -> not spike
-ONSET_LOW = 1.10        # onset bracket: last raw reading <= this x level
-ONSET_HIGH = 1.15       # onset bracket: first raw reading >= this x level
+def med(x):
+    return qtl(x, 0.5)
 
 
-def median(xs):
-    s = sorted(xs)
-    n = len(s)
-    if n == 0:
+def qtl(x, q):
+    s = sorted(x); n = len(s)
+    if not n:
         return 0.0
-    m = n // 2
-    if n % 2:
-        return s[m]
-    return 0.5 * (s[m - 1] + s[m])
+    p = q * (n - 1); lo = int(p)
+    return s[lo] + (s[min(lo + 1, n - 1)] - s[lo]) * (p - lo)
 
 
-def quantile(xs, q):
-    s = sorted(xs)
-    if not s:
-        return 0.0
-    pos = q * (len(s) - 1)
-    lo = int(pos)
-    hi = min(lo + 1, len(s) - 1)
-    frac = pos - lo
-    return s[lo] * (1 - frac) + s[hi] * frac
+def roll(v, w=5):
+    n = len(v); h = w // 2
+    return [med(v[max(0, i - h):min(n, i + h + 1)]) for i in range(n)]
 
 
-def mad(xs, med=None):
-    if med is None:
-        med = median(xs)
-    return median([abs(x - med) for x in xs])
-
-
-def active_readings(ts, vs):
-    """Return [(t, v)] with low floor readings removed."""
-    n = len(vs)
-    order = sorted(range(n), key=lambda i: vs[i])
-    sval = [vs[i] for i in order]
-    best_k = None
-    best_gap = 0.0
-    for k in range(1, n):
-        if k > int(0.9 * n):
-            break
-        lo, hi = sval[k - 1], sval[k]
-        if lo <= 0 or hi <= 0:
+def act(ts, vs):
+    """(t, v) pairs with low inactive floor readings removed: split
+    at the largest log-gap when the low cluster is tight and well
+    below the active median. A leading low block is kept."""
+    n = len(vs); sv = sorted(vs); zp = list(zip(ts, vs))
+    bk = None; bg = 0.35
+    for k in range(1, int(0.9 * n) + 1):
+        lo, hi = sv[k - 1], sv[k]
+        if lo <= 0:
             continue
-        gap = math.log(hi / lo)
-        if gap < FLOOR_GAP or gap <= best_gap:
+        g = math.log(hi / lo)
+        if g <= bg or sv[0] <= 0 or math.log(sv[k - 1] / sv[0]) > 1.5:
             continue
-        upper_med = median(sval[k:])
-        # The floor cluster must be tight (near-constant low level) and
-        # well below the active level: a genuine low tail of a rise, or a
-        # lower operating level, fails one of these.
-        if math.log(sval[k - 1] / sval[0]) > FLOOR_TIGHT:
+        if lo < 0.5 * med(sv[k:]):
+            bg, bk = g, k
+    if bk is None or n - bk < 0.35 * n:
+        return zp
+    thr = sv[bk - 1]
+    fh = next((i for i, v in enumerate(vs) if v > thr), n)
+    if all(v > thr for v in vs[fh:]):
+        return zp
+    return [(t, v) for t, v in zp if v > thr]
+
+
+def thin(at, av):
+    n = len(at)
+    if n <= 260:
+        return at, av
+    st = (n - 1) / 259
+    idx = sorted({min(n - 1, int(round(i * st))) for i in range(260)})
+    return [at[i] for i in idx], [av[i] for i in idx]
+
+
+def sol3(a):
+    (a1, b1, c1, d1), (a2, b2, c2, d2), (a3, b3, c3, d3) = a
+
+    def det(x1, y1, z1, x2, y2, z2, x3, y3, z3):
+        return x1 * (y2 * z3 - y3 * z2) - y1 * (x2 * z3 - x3 * z2) \
+            + z1 * (x2 * y3 - x3 * y2)
+
+    d = det(a1, b1, c1, a2, b2, c2, a3, b3, c3)
+    if abs(d) < 1e-12:
+        return None
+    return [det(d1, b1, c1, d2, b2, c2, d3, b3, c3) / d,
+            det(a1, d1, c1, a2, d2, c2, a3, d3, c3) / d,
+            det(a1, b1, d1, a2, b2, d2, a3, b3, d3) / d]
+
+
+def scan(tt, tv):
+    """Best change split: qualifies via the whole-post median
+    (step/rise) or a high quantile of the following window (a
+    short spike); best maximises MAD separation. (score, j, pm)."""
+    se = lambda v, c: 1.2533 * med([abs(x - c) for x in v]) / math.sqrt(len(v))
+    m = len(tt); t0, t1 = tt[0], tt[-1]
+    best = (-1, 0, 0)
+    for j in range(6, m - 6):
+        if tt[j - 1] - t0 < 10 or t1 - tt[j] < 14:
             continue
-        if lo < FLOOR_MED_RATIO * upper_med:
-            best_gap = gap
-            best_k = k
-    if best_k is None:
-        return list(zip(ts, vs))
-    # Guard 1: the upper side must hold a substantial share of readings.
-    # Otherwise the "floor" is really the baseline and the upper side is
-    # a minority of high outliers/glitches, which must not eat the
-    # baseline. The line is 40%: the dev set's genuine floors leave the
-    # upper side at 54-98%, while isolated-glitch clusters sit far below.
-    if n - best_k < 0.4 * n:
-        return list(zip(ts, vs))
-    thr = sval[best_k - 1]
-    # Guard 2: if every low reading precedes every high reading, the low
-    # side is a single leading block -- the baseline of an abrupt step,
-    # not a recurring floor (genuine floors recur interleaved with active
-    # readings). Removing it would delete the pre-change baseline and
-    # hide the step. A trailing low block (inactive period at the end)
-    # is still removed.
-    lows_first = True
-    seen_high = False
-    for v in vs:
-        if v > thr:
-            seen_high = True
-        elif seen_high:
-            lows_first = False
-            break
-    if lows_first:
-        return list(zip(ts, vs))
-    return [(t, v) for t, v in zip(ts, vs) if v > thr]
+        pm = med(tv[:j])
+        if pm <= 0:
+            continue
+        post = tv[j:]; pmed = med(post)
+        win = tv[j:j + 10]; wq = qtl(win, 0.7)
+        cp = pmed >= 1.20 * pm; cw = wq >= 1.32 * pm
+        if not (cp or cw):
+            continue
+        sp = se(tv[:j], pm); score = -1
+        if cp:
+            score = max(score, (pmed - pm) / (sp + se(post, pmed) + 1e-12))
+        if cw:
+            score = max(score, (wq - pm) / (sp + se(win, med(win)) + 1e-12))
+        if score > best[0]:
+            best = (score, j, pm)
+    return best if best[0] > -1 else None
 
 
-def rolling_median(vals, win=SMOOTH_WIN):
-    n = len(vals)
-    half = win // 2
-    out = []
-    for i in range(n):
-        a = max(0, i - half)
-        b = min(n, i + half + 1)
-        out.append(median(vals[a:b]))
-    return out
+def lroot(at, sm, jf, lv, bl, tg):
+    """Baseline crossing of a curve fitted to the rising limb
+    (departure to 90% of target). Fit points start just above the
+    baseline, or above a pre-onset operating level when one sits
+    well above the baseline's lower quartile. Early-weighted
+    quadratic, line fallback for a convex limb. None for a
+    short/sparse limb, a step-like jump, or a poor fit."""
+    n = len(at)
+    lo = jf
+    while lo > 0 and med(sm[max(0, lo - 4):lo]) > 1.05 * bl:
+        lo -= 1
+    hi = next((i for i in range(lo, n - 1) if med(sm[i:i + 3]) >= 0.9 * tg), n - 1)
+    if at[hi] - at[lo] < 4:
+        return None
+    for i in range(max(lo, 1), hi + 1):
+        pv = med(sm[max(lo, i - 3):i])
+        if pv <= 1.35 * bl and sm[i] >= 1.35 * pv and med(sm[i:i + 3]) >= 0.75 * tg:
+            return None
+    thr = 1.05 * bl if lv <= 1.15 * bl else 1.10 * lv
+    pts = [(at[i], sm[i]) for i in range(lo, hi + 1) if sm[i] >= thr]
+    if len(pts) < 6:
+        return None
+    gp = sorted(pts[k + 1][0] - pts[k][0] for k in range(len(pts) - 1))
+    if gp[len(gp) // 2] > 4.5:
+        return None
+    x0 = pts[0][0]; ue = pts[-1][0] - x0
+    s = [0] * 5; ty = [0] * 3
+    for t, y in pts:
+        u = t - x0; p = 1; w = 1 / (1 + 2 * u / ue)
+        for k in range(5):
+            s[k] += w * p
+            if k < 3:
+                ty[k] += w * p * y
+            p *= u
+    cf = sol3([[s[0], s[1], s[2], ty[0]], [s[1], s[2], s[3], ty[1]],
+               [s[2], s[3], s[4], ty[2]]])
+    if cf is None:
+        return None
+    a, b, c = cf
+    if abs(a + b * ue + c * ue * ue - pts[-1][1]) > 0.3 * pts[-1][1]:
+        return None
+    if abs(c) < 1e-12:
+        rt = [(bl - a) / b] if b > 0 else []
+    else:
+        d = b * b - 4 * c * (a - bl)
+        if d < 0:
+            rt = []
+        else:
+            sq = math.sqrt(d)
+            rt = [(-b - sq) / (2 * c), (-b + sq) / (2 * c)]
+    cd = [r for r in rt if -2.5 * ue <= r <= 0.15 * ue and b + 2 * c * r > 0]
+    if not cd:
+        m = len(pts)
+        su = sum(t - x0 for t, _ in pts); sy = sum(y for _, y in pts)
+        suu = sum((t - x0) ** 2 for t, _ in pts); suy = sum((t - x0) * y for t, y in pts)
+        den = m * suu - su * su
+        if den <= 0:
+            return None
+        b = (m * suy - su * sy) / den; a = (sy - b * su) / m
+        if b <= 0 or abs(a + b * ue - pts[-1][1]) > 0.3 * pts[-1][1]:
+            return None
+        cd = [(bl - a) / b]
+        if not (-2.5 * ue <= cd[0] <= 0.15 * ue):
+            return None
+    return x0 + max(cd)
 
 
-def confirmed(at, onset_t):
-    """Confirmation requirements for a change at onset_t.
-
-    Returns (ok, pre_count, pre_span, post_count, post_span)."""
-    pre = [t for t in at if t < onset_t]
-    post = [t for t in at if t >= onset_t]
-    pre_count = len(pre)
-    pre_span = (pre[-1] - pre[0]) if pre_count else 0.0
-    post_count = len(post)
-    post_span = (post[-1] - post[0]) if post_count else 0.0
-    ok = (pre_count >= 6 and pre_span >= 10.0
-          and post_count >= 7 and post_span >= 14.0)
-    return ok, pre_count, pre_span, post_count, post_span
+def conf(at, ot):
+    k = bisect_left(at, ot); n = len(at)
+    return k >= 6 and at[k - 1] - at[0] >= 10 and n - k >= 7 and at[-1] - at[k] >= 14
 
 
-def bracket_onset(at, av, sm, level, start_idx):
-    """Onset = midpoint between the last raw reading <= ONSET_LOW*level
-    before the departure and the first raw reading >= ONSET_HIGH*level
-    at/after start_idx. Falls back to the start reading's time."""
-    first_above = None
-    for k in range(start_idx, len(av)):
-        if av[k] >= ONSET_HIGH * level:
-            first_above = k
-            break
-    if first_above is None:
-        return at[start_idx]
-    last_below = None
-    for k in range(first_above - 1, -1, -1):
-        if av[k] <= ONSET_LOW * level:
-            last_below = k
-            break
-    if last_below is None:
-        return at[first_above]
-    return 0.5 * (at[last_below] + at[first_above])
+def brk(at, av, pm, tg, i0):
+    """Onset bracket: midpoint between the last near-baseline raw
+    reading and the first clearly departed one whose successors
+    stay departed. Thresholds scale with departure size."""
+    ht = max(1.15 * pm, pm + 0.22 * (tg - pm)); lt = pm + 0.06 * (tg - pm)
+    n = len(at)
+    fa = next((i for i in range(i0, n) if av[i] >= ht
+               and (n - i < 2 or med(av[i:i + 5]) >= 0.97 * ht)), None)
+    if fa is None:
+        return at[i0]
+    lb = next((k for k in range(fa - 1, -1, -1) if av[k] <= lt), None)
+    return at[fa] if lb is None else 0.5 * (at[lb] + at[fa])
 
 
-def walk_back_onset(at, av, sm, k_star, level):
-    """Walk back from split k_star while the trailing 6-reading median
-    stays above ONSET_LOW*level; return the index where the departure
-    begins."""
-    j = k_star
+def wbk(sm, k, lv):
+    j = k
     while j > 0:
-        window = av[max(0, j - 6):j]
-        if not window:
-            break
-        if median(window) < ONSET_LOW * level:
+        w = sm[max(0, j - 6):j]
+        if not w or med(w) < 1.15 * lv:
             break
         j -= 1
     return max(j, 0)
 
 
-def _thin(at, av, cap=300):
-    """Evenly thin a series to at most `cap` points (keeps first/last)."""
-    n = len(at)
-    if n <= cap:
-        return at, av
-    step = (n - 1) / (cap - 1)
-    idx = sorted({min(n - 1, int(round(i * step))) for i in range(cap)})
-    return [at[i] for i in idx], [av[i] for i in idx]
+def trun(at, av, base):
+    """Elevated run at the series end: (count, start, end) or
+    None. Elevated: above 1.35x base. The run must reach the
+    final readings (one trailing + one interior dip allowed);
+    a decaying run is a restart transient."""
+    n = len(at); e = n - 1
+    if av[e] <= 1.35 * base:
+        e -= 1
+    if e < 0 or av[e] <= 1.35 * base or at[-1] - at[e] > 2:
+        return None
+    cnt = dips = 0; s = i = e
+    while i >= 0:
+        if av[i] > 1.35 * base:
+            cnt += 1; s = i
+        else:
+            dips += 1
+            if dips > 1:
+                break
+        i -= 1
+    if cnt < 2:
+        return None
+    if (cnt >= 3 and av[e] < 1.25 * base
+            and med(av[s + cnt // 2:e + 1]) < 0.85 * med(av[s:s + cnt // 2])):
+        return None
+    return cnt, s, e
+
+
+def rc(at, av, sm, base, run):
+    """Rule C: clear departure only at the very end — 2 to 5
+    elevated readings, last active time within 7 days of the
+    first elevated one, not a return to an earlier high regime."""
+    cnt, s, e = run
+    if not (2 <= cnt <= 5) or at[-1] - at[s] >= 7:
+        return False
+    rm = med(av[s:e + 1])
+    if rm < 1.45 * base or (cnt == 2 and rm < 1.55 * base):
+        return False
+    if s >= 7:
+        sust = max(roll(sm[:s], 7))
+        if sust > 0 and rm <= 1.15 * sust:
+            return False
+    return True
+
+
+def otail(at, sm, lv, ot, s, e):
+    """True when no sustained elevation sits between onset and
+    tail run: the change is nothing but the tail."""
+    run = 0
+    for i in range(len(at)):
+        if at[i] < ot or s <= i <= e:
+            continue
+        if sm[i] >= 1.3 * lv:
+            run += 1
+            if run >= 3:
+                return False
+        else:
+            run = 0
+    return True
+
+
+def rr(at, sm, ot):
+    """Last-window vs early-post median ratio from onset: near 1
+    for a plateau, well above 1 for a rise."""
+    n = len(at); span = at[-1] - ot
+    if span <= 0:
+        return 1
+    i0 = next((i for i, t in enumerate(at) if t >= ot), n - 1)
+    mid = [sm[i] for i in range(i0, n) if 0.15 * span <= at[i] - ot < 0.35 * span]
+    last = [sm[i] for i in range(i0, n) if at[i] - ot >= 0.75 * span]
+    if not mid:
+        mid = sm[i0:i0 + max(1, (n - i0) // 4)]
+    if not last:
+        last = sm[n - max(3, (n - i0) // 4):]
+    mm = med(mid)
+    return med(last) / mm if mm > 0 else 1
 
 
 def classify(ts, vs):
-    act = active_readings(ts, vs)
-    n = len(act)
-    if n == 0:
-        return "insufficient_data", None
-    at = [t for t, _ in act]
-    av = [v for _, v in act]
-
-    # Rule A: fewer than 15 active readings.
-    if n < 15:
-        return "insufficient_data", None
-    # Rule B: active span under 14 days.
-    if at[-1] - at[0] < 14.0:
-        return "insufficient_data", None
-
-    sm = rolling_median(av)
-
-    # ---- split scan (on a thinned copy for speed) -----------------------
-    tt, tv = _thin(at, av)
-    m = len(tt)
-    best = None  # (score, k, pre_med, post_med)
-    for k in range(6, m - 6):
-        pre = tv[:k]
-        post = tv[k:]
-        if tt[k - 1] - tt[0] < 10.0:
-            continue
-        if tt[-1] - tt[k] < 14.0:
-            continue
-        pre_med = median(pre)
-        post_med = median(post)
-        if pre_med <= 0 or post_med < SPLIT_RATIO * pre_med:
-            continue
-        se = (1.2533 * mad(pre, pre_med) / math.sqrt(k)
-              + 1.2533 * mad(post, post_med) / math.sqrt(m - k))
-        score = (post_med - pre_med) / (se + 1e-12)
-        if best is None or score > best[0]:
-            best = (score, k, pre_med, post_med)
-
-    if best is not None:
-        _, k_star, pre_med, _ = best
-        level = quantile(tv[:k_star], 0.60)
-        if level <= 0:
-            level = pre_med
-        # Map the thinned split time back to the full series.
-        t_star = tt[k_star]
-        k_full = next((i for i, t in enumerate(at) if t >= t_star), n - 1)
-        start = walk_back_onset(at, av, sm, k_full, level)
-        onset_t = bracket_onset(at, av, sm, level, start)
-
-        # Post-onset shape from the smoothed series.
-        post_sm = sm[k_full:]
-        end_n = max(3, len(post_sm) // 4)
-        end_med = median(post_sm[-end_n:]) if post_sm else 0.0
-        peak_med = max(post_sm) if post_sm else 0.0
-        peak_idx = (post_sm.index(peak_med) + k_full) if post_sm else 0
-        k_star = k_full
-        # Spike: peaks well above the level, then returns near it.
-        if (peak_med >= SPIKE_PEAK * level
-                and end_med <= SPIKE_END * level
-                and peak_med >= SPIKE_PEAK_END * end_med
-                and peak_idx < n - end_n):
-            # Spike extent: readings above ONSET_HIGH*level around the peak.
-            lo = peak_idx
-            while lo > 0 and sm[lo - 1] > ONSET_HIGH * level:
-                lo -= 1
-            hi = peak_idx
-            while hi + 1 < n and sm[hi + 1] > ONSET_HIGH * level:
-                hi += 1
-            if (hi - lo + 1 >= SPIKE_MIN_N
-                    and at[hi] - at[lo] >= SPIKE_SPAN_D):
-                ok, _, _, _, _ = confirmed(at, onset_t)
-                if not ok:
-                    return "insufficient_data", None
-                return "spike_recovery", onset_t
-        # Still elevated at the end: rise or step.
-        if end_med >= END_ELEV * level:
-            ok, _, _, _, _ = confirmed(at, onset_t)
-            if not ok:
-                return "insufficient_data", None
-            post_t0 = at[k_star]
-            span = at[-1] - post_t0
-            if span > 0:
-                mid_vals = [sm[i] for i in range(k_star, n)
-                            if 0.25 * span <= at[i] - post_t0 < 0.50 * span]
-                last_vals = [sm[i] for i in range(k_star, n)
-                             if at[i] - post_t0 >= 0.75 * span]
-            else:
-                mid_vals, last_vals = [], []
-            if not mid_vals:
-                mid_vals = sm[k_star:k_star + max(1, (n - k_star) // 4)]
-            if not last_vals:
-                last_vals = sm[n - end_n:]
-            m_mid = median(mid_vals)
-            ratio = median(last_vals) / m_mid if m_mid > 0 else 1.0
-            label = "sustained_rise" if ratio >= RISE_RATIO \
-                else "step_stable"
-            return label, onset_t
-        # Split found but the series returns to baseline without spike
-        # shape: a recurring level, not a confirmed change.
-        return "no_change", None
-
-    # ---- no split: look for a spike via departure runs -------------------
-    base = median(sm[:8])
+    NC = ("no_change", None); ID = ("insufficient_data", None)
+    ac = act(ts, vs); n = len(ac)
+    if n < 15:  # rule A
+        return ID
+    at = [t for t, _ in ac]; av = [v for _, v in ac]
+    if at[-1] - at[0] < 14:  # rule B
+        return ID
+    sm = roll(av); base = qtl(sm, 0.25)
     if base <= 0:
-        return "insufficient_data", None
-    thr = ONSET_HIGH * base
+        return ID
+
+    def clamp(ot):
+        return min(max(ot, ts[0]), ts[-1])
+
+    def lab(ot):
+        return "sustained_rise" if rr(at, sm, ot) >= 1.18 else "step_stable"
+
+    tt, tv = thin(at, sm)
+    best = scan(tt, tv)
+    if best is not None:
+        _, j, _ = best
+        jf = next((i for i, t in enumerate(at) if t >= tt[j]), n - 1)
+        pm = med(sm[:jf])
+        lv = qtl(sm[:jf], 0.6) or pm
+        bl = qtl(sm[:jf], 0.3) or pm
+        if pm > 0:
+            post = sm[jf:]
+            en = max(3, len(post) // 4)
+            em = med(post[-en:]); el = qtl(post[-en:], 0.25)
+            peak = max(post); pk = jf + post.index(peak)
+            run = trun(at, av, lv)
+            tc = run is not None and rc(at, av, sm, lv, run)
+            # spike: clear peak recovering toward baseline; a
+            # lower peak needs fuller recovery + high run median
+            if peak >= 1.35 * em and pk < n - en:
+                lo = pk
+                while lo > 0 and sm[lo - 1] > 1.15 * pm:
+                    lo -= 1
+                hi = pk
+                while hi + 1 < n and sm[hi + 1] > 1.15 * pm:
+                    hi += 1
+                rm = med(sm[lo:hi + 1])
+                sp = (peak >= 1.55 * pm and el <= 1.35 * pm and rm >= 1.30 * pm) or \
+                    (peak >= 1.45 * pm and el <= 1.15 * pm and rm >= 1.38 * pm)
+                if sp and hi - lo >= 3 and at[hi] - at[lo] >= 0.4:
+                    ot = brk(at, av, pm, peak, lo)
+                    if tc and otail(at, sm, lv, ot, run[1], run[2]):
+                        return ID
+                    if conf(at, ot):
+                        return "spike_recovery", clamp(ot)
+                    return ID if tc else NC
+            # still elevated at the end: rise or step; bracket
+            # onset, pulled earlier by the limb fit if climbing
+            if em >= 1.18 * pm:
+                ot = brk(at, av, pm, em, wbk(sm, jf, lv))
+                if rr(at, sm, ot) >= 1.10:
+                    lr = lroot(at, sm, jf, lv, bl, em)
+                    if lr is not None and lr < ot and ot - lr <= 45:
+                        ot = max(lr, at[0])
+                if tc and otail(at, sm, lv, ot, run[1], run[2]):
+                    return ID
+                if not conf(at, ot):
+                    return ID if tc else NC
+                return lab(ot), clamp(ot)
+            return NC
+
+    # no split: departure runs (a spike the scan could not confirm)
+    thr = 1.15 * base
     i = 0
     while i < n:
-        if sm[i] > thr and i + 3 <= n and all(
-                sm[j] > thr for j in range(i, i + 3)):
+        if i + 2 < n and sm[i] > thr and sm[i + 1] > thr and sm[i + 2] > thr:
             j = i
             while j < n and sm[j] > thr:
                 j += 1
             peak = max(sm[i:j])
-            end_med = median(sm[n - max(3, (n - j) // 2):]) \
-                if j < n else peak
-            if (peak >= SPIKE_PEAK * base
-                    and end_med <= SPIKE_END * base
-                    and peak >= SPIKE_PEAK_END * end_med
-                    and at[j - 1] - at[i] >= SPIKE_SPAN_D
-                    and j - i >= SPIKE_MIN_N):
-                onset_t = bracket_onset(at, av, sm, base, i)
-                ok, _, _, _, _ = confirmed(at, onset_t)
-                if not ok:
-                    return "insufficient_data", None
-                return "spike_recovery", onset_t
-            # End departure (rule C): elevated run reaching the end.
-            if j >= n - 3 and peak >= 1.25 * base:
-                run_tail = av[i:j]
-                # A decaying tail is a restart transient, not a departure.
-                if len(run_tail) >= 2 and median(run_tail[-2:]) \
-                        < 0.85 * peak:
-                    i = j
+            em = med(sm[n - max(3, (n - j) // 2):]) if j < n else peak
+            if (peak >= 1.5 * base and em <= 1.3 * base and peak >= 1.35 * em
+                    and at[j - 1] - at[i] >= 1.5 and j - i >= 4):
+                ot = brk(at, av, base, peak, i)
+                if conf(at, ot):
+                    return "spike_recovery", clamp(ot)
+                i = j
+                continue
+            if j >= n - 3 and peak >= 1.45 * base:
+                tail = av[i:j]
+                if len(tail) >= 2 and med(tail[-2:]) < 0.85 * peak:
+                    i = j  # decaying tail: a restart transient
                     continue
-                post_count = n - i
-                post_span = at[-1] - at[i]
-                if post_count < 7 or post_span < 14.0:
-                    return "insufficient_data", None
-                if peak >= 1.30 * base:
-                    onset_t = bracket_onset(at, av, sm, base, i)
-                    ok, _, _, _, _ = confirmed(at, onset_t)
-                    if not ok:
-                        return "insufficient_data", None
-                    post_t0 = at[i]
-                    span = at[-1] - post_t0
-                    mid_vals = [sm[k] for k in range(i, n)
-                                if 0.25 * span <= at[k] - post_t0
-                                < 0.50 * span]
-                    last_vals = [sm[k] for k in range(i, n)
-                                 if at[k] - post_t0 >= 0.75 * span]
-                    m_mid = median(mid_vals) if mid_vals else 0.0
-                    ratio = median(last_vals) / m_mid if m_mid > 0 else 1.0
-                    label = "sustained_rise" if ratio >= RISE_RATIO \
-                        else "step_stable"
-                    return label, onset_t
-                return "insufficient_data", None
+                if n - i < 7 or at[-1] - at[i] < 14:
+                    return ID
+                ot = brk(at, av, base, peak, i)
+                if not conf(at, ot):
+                    return ID
+                return lab(ot), clamp(ot)
             i = j
         else:
             i += 1
 
-    # ---- raw tail check (rule C): a short, sharp departure at the very
-    # end that smoothing dilutes. 2-5 elevated readings, tail < 7 days.
-    tail_thr = 1.5 * base
-    tail = [k for k in range(max(0, n - 8), n) if av[k] > tail_thr]
-    if tail and tail[-1] == n - 1 and 2 <= len(tail) <= 5:
-        first_elev = tail[0]
-        pre_idx = [k for k in range(first_elev) if av[k] <= tail_thr]
-        if pre_idx:
-            mid = 0.5 * (at[pre_idx[-1]] + at[first_elev])
-            if at[-1] - mid < 7.0:
-                return "insufficient_data", None
-    if tail and tail[-1] == n - 1 and len(tail) >= 6:
-        if at[-1] - at[tail[0]] < 14.0:
-            return "insufficient_data", None
-
-    return "no_change", None
+    run = trun(at, av, base)
+    if run is not None and rc(at, av, sm, base, run):
+        return ID
+    return NC
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    in_dir = os.getenv("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.getenv("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
-    stems = []
-    if os.path.isdir(in_dir):
-        stems = sorted(f[:-3] for f in os.listdir(in_dir)
-                       if f.endswith(".in"))
-    if not stems:
+    if not os.path.isdir(in_dir):
         return 0
-    for stem in stems:
-        with open(os.path.join(in_dir, stem + ".in"),
-                  encoding="utf-8") as f:
-            data = json.loads(f.read())
-        label, onset = classify(data["timestamps"], data["values"])
-        out = {"label": label, "onset_time": onset}
-        with open(os.path.join(out_dir, stem + ".out"), "w",
-                  encoding="utf-8") as f:
-            f.write(json.dumps(out) + "\n")
+    for name in sorted(os.listdir(in_dir)):
+        if not name.endswith(".in"):
+            continue
+        with open(os.path.join(in_dir, name)) as f:
+            data = json.load(f)
+        try:
+            label, onset = classify(data["timestamps"], data["values"])
+        except Exception:
+            label, onset = "insufficient_data", None
+        with open(os.path.join(out_dir, name[:-3] + ".out"), "w") as f:
+            f.write(json.dumps({"label": label, "onset_time": onset}) + "\n")
     return 0
 
 
